@@ -111,6 +111,9 @@ pub(super) struct LastLayout {
     /// line numbers, zero without a gutter decoration collection. Part of
     /// `line_number_width`.
     pub(super) gutter_decorations_width: Pixels,
+    /// Width reserved for the breakpoint strip at the outer edge of the gutter,
+    /// zero while breakpoints are disabled. Part of `line_number_width`.
+    pub(super) breakpoint_width: Pixels,
     /// The buffer row that inline completion ghost lines follow, and their height.
     pub(super) ghost_lines: Option<(usize, Pixels)>,
     /// How many spacer rows stand above and below each laid-out row, in

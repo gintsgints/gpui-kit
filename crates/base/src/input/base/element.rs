@@ -107,6 +107,9 @@ pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
 const FOLD_ICON_WIDTH: Pixels = px(14.);
 const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
+/// Width of the breakpoint strip at the outer edge of the gutter, when it is enabled.
+const BREAKPOINT_GUTTER_WIDTH: Pixels = px(14.);
+const BREAKPOINT_DOT_WIDTH: Pixels = px(8.);
 /// The side of a line decoration's gutter icon, as a fraction of the line height.
 const GUTTER_ICON_SIZE: f32 = 0.6;
 /// Space between a gutter icon and the line numbers, as a fraction of the line height.
@@ -638,6 +641,28 @@ fn place_spacer_backgrounds(
         .collect()
 }
 
+/// Width the breakpoint strip claims at the outer edge of the gutter: zero unless the
+/// state asked for it and there is a gutter to put it in. Without line numbers the
+/// strip has nothing to sit beside and would draw its dots over the text.
+fn breakpoint_gutter_width<M: InputModeKind>(state: &InputBaseState<M>) -> Pixels {
+    if state.breakpoints_enabled && state.mode.line_number() {
+        BREAKPOINT_GUTTER_WIDTH
+    } else {
+        px(0.)
+    }
+}
+
+/// Return the x of the breakpoint strip, relative to the input bounds.
+///
+/// The strip stands outside every gutter column, at the gutter's outer edge.
+fn breakpoint_gutter_x(last_layout: &LastLayout) -> Pixels {
+    gutter_column_x(
+        last_layout,
+        last_layout.line_number_width - last_layout.breakpoint_width,
+        last_layout.breakpoint_width,
+    )
+}
+
 fn editor_gutter_bounds(
     input_bounds: Bounds<Pixels>,
     line_number_width: Pixels,
@@ -927,6 +952,7 @@ fn line_number_column_width(last_layout: &LastLayout, folding: bool) -> Pixels {
     last_layout.line_number_width
         - last_layout.gutter_icon_width
         - last_layout.gutter_decorations_width
+        - last_layout.breakpoint_width
         - last_layout.gutter_gap
         - fold_column_width(folding)
 }
@@ -1178,6 +1204,15 @@ struct LineDecorationLayout {
     backgrounds: Vec<(Pixels, Pixels, Hsla)>,
     /// List of (bounds, SVG asset path, color) gutter icons
     icons: Vec<(Bounds<Pixels>, SharedString, Hsla)>,
+}
+
+/// Layout information for the clickable breakpoint gutter.
+#[derive(Default)]
+struct BreakpointLayout {
+    /// Hitbox over the strip, used to reveal the unset dots on hover.
+    hitbox: Option<Hitbox>,
+    /// One `(is_set, dot_element)` per visible buffer line.
+    dots: Vec<(bool, gpui::AnyElement)>,
 }
 
 pub(super) struct TextElement<M: InputModeKind, R = ()> {
@@ -2019,8 +2054,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_number_width += FOLD_ICON_HITBOX_WIDTH
         }
 
+        // Reserve the breakpoint strip at the outer edge, so the columns move
+        // toward the text rather than the dots sitting on top of them.
         (
-            line_number_width + Self::gutter_decorations_width(state),
+            line_number_width
+                + Self::gutter_decorations_width(state)
+                + breakpoint_gutter_width(state),
             gap,
         )
     }
@@ -2600,6 +2639,101 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
         }
         layout
+    }
+
+    /// Prepaint one clickable dot per visible line in the breakpoint strip, coloured
+    /// for the lines that carry a breakpoint. Mirrors [`Self::layout_fold_icons`].
+    fn layout_breakpoints(
+        &self,
+        origin_x: Pixels,
+        bounds: &Bounds<Pixels>,
+        last_layout: &LastLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> BreakpointLayout {
+        let width = last_layout.breakpoint_width;
+        if width == px(0.) {
+            return BreakpointLayout::default();
+        }
+        let (breakpoints, set_color, unset_color) = {
+            let state = self.state.read(cx);
+            let style = &state.editor_style;
+            (
+                state.breakpoints.clone(),
+                style.editor_breakpoint.unwrap_or(style.diagnostics.error),
+                style.muted_foreground.opacity(0.4),
+            )
+        };
+
+        let strip_x = origin_x + breakpoint_gutter_x(last_layout);
+        let mut layout = BreakpointLayout {
+            hitbox: Some(window.insert_hitbox(
+                Bounds::new(
+                    point(strip_x, bounds.origin.y + last_layout.visible_top),
+                    size(width, bounds.size.height),
+                ),
+                HitboxBehavior::Normal,
+            )),
+            dots: Vec::with_capacity(last_layout.visible_buffer_lines.len()),
+        };
+
+        let line_height = last_layout.line_height;
+        for (&buffer_line, (top, _)) in last_layout
+            .visible_buffer_lines
+            .iter()
+            .zip(last_layout.row_extents())
+        {
+            let is_set = breakpoints.contains(&buffer_line);
+            let dot_origin = point(
+                strip_x + (width - BREAKPOINT_DOT_WIDTH).half(),
+                bounds.origin.y + top + (line_height - BREAKPOINT_DOT_WIDTH).half(),
+            );
+
+            let mut dot = gpui::div()
+                .id(("breakpoint", buffer_line))
+                .size(BREAKPOINT_DOT_WIDTH)
+                .rounded_full()
+                .bg(if is_set { set_color } else { unset_color })
+                .on_mouse_down(MouseButton::Left, {
+                    let state = self.state.clone();
+                    move |_, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state.update(cx, |state, cx| state.toggle_breakpoint(buffer_line, cx));
+                    }
+                })
+                .into_any_element();
+            dot.prepaint_as_root(
+                dot_origin,
+                size(BREAKPOINT_DOT_WIDTH, BREAKPOINT_DOT_WIDTH).into(),
+                window,
+                cx,
+            );
+
+            layout.dots.push((is_set, dot));
+        }
+
+        layout
+    }
+
+    /// Paint the breakpoint dots: a set line always, an unset one only while the strip
+    /// is hovered, so any line can be clicked to add one without the gutter reading as
+    /// a column of dots the rest of the time.
+    fn paint_breakpoints(
+        &mut self,
+        layout: &mut BreakpointLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let is_hovered = layout
+            .hitbox
+            .as_ref()
+            .is_some_and(|hitbox| hitbox.is_hovered(window));
+
+        for (is_set, dot) in layout.dots.iter_mut() {
+            if *is_set || is_hovered {
+                dot.paint(window, cx);
+            }
+        }
     }
 
     /// Paint fold icons using prepaint hitboxes.
@@ -3673,6 +3807,8 @@ pub(super) struct PrepaintState {
     bounds: Bounds<Pixels>,
     /// Fold icon layout data
     fold_icon_layout: FoldIconLayout,
+    /// Breakpoint gutter layout data
+    breakpoint_layout: BreakpointLayout,
     folded_lines: FoldedLines,
     /// Line decoration layout data
     line_decoration_layout: LineDecorationLayout,
@@ -4105,6 +4241,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_gap,
             gutter_icon_width: Self::gutter_icon_width(state, line_height),
             gutter_decorations_width: Self::gutter_decorations_width(state),
+            breakpoint_width: breakpoint_gutter_width(state),
             ghost_lines: None,
             spacer_rows,
             gutter_side,
@@ -4537,6 +4674,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let line_decoration_layout =
             self.layout_line_decorations(original_x, &bounds, &last_layout, cx);
         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
+        let breakpoint_layout =
+            self.layout_breakpoints(original_x, &bounds, &last_layout, window, cx);
         self.request_reveal(
             input_bounds,
             &cursor_infos,
@@ -4646,6 +4785,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations,
             indent_guides_path,
             fold_icon_layout,
+            breakpoint_layout,
             folded_lines,
             line_decoration_layout,
             spacer_backgrounds,
@@ -5017,6 +5157,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 cx,
             );
         }
+
+        self.paint_breakpoints(&mut prepaint.breakpoint_layout, window, cx);
+
         if let Some(hitbox) = prepaint.hover_definition_hitbox.as_ref()
             && !window.modifiers().alt
         {
@@ -10435,6 +10578,7 @@ mod tests {
                     gutter_gap: LINE_NUMBER_RIGHT_MARGIN,
                     gutter_icon_width: px(0.),
                     gutter_decorations_width: px(0.),
+                    breakpoint_width: px(0.),
                     ghost_lines: None,
                     spacer_rows: Vec::new(),
                     gutter_side: crate::Side::Left,
