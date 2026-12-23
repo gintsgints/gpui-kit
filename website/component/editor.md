@@ -320,12 +320,13 @@ application can bind the shortcut to its own search field.
 ```rust
 let editor = cx.new(|cx| EditorState::new(window, cx).searchable(false));
 
-// Search from the application's own field
+// Search from the application's own field. A changed query selects the
+// first match at or after the cursor and scrolls it into view
 editor.update(cx, |state, cx| {
     state.set_search_query("needle", true, cx);
 });
 
-// Navigate; each call scrolls the match into view
+// Navigate; each call selects the match and scrolls it into view
 editor.update(cx, |state, cx| {
     state.next_search_match(cx);
     state.previous_search_match(cx);

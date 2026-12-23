@@ -116,14 +116,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         let query_changed = query != self.search_session.query;
         // A retained query resumes its previous occurrence. Only a new query
-        // is anchored to the current viewport.
-        self.search_session.anchor_offset = if query_changed {
-            self.last_layout
-                .as_ref()
-                .map(|layout| layout.visible_range_offset.start)
-        } else {
-            None
-        };
+        // is anchored to the cursor.
+        self.search_session.anchor_offset = query_changed.then(|| self.search_anchor_offset());
         let case_insensitive = self.search_session.case_insensitive;
         self.search_session.update_query(query, case_insensitive);
         self.search_session.matcher.update(&self.text);
@@ -170,8 +164,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// current index from [`InputBaseState::search_session`], and end the
     /// search with [`InputBaseState::close_search`].
     ///
-    /// A changed query or case mode starts at the current viewport. Setting
-    /// the same query and case mode again retains the current occurrence.
+    /// A changed query or case mode selects the first match at or after the
+    /// cursor, wrapping to the first match in the text, and scrolls it into
+    /// view. When the cursor is outside the viewport, the search starts at the
+    /// top of the viewport instead. Setting the same query and case mode again
+    /// retains the current occurrence and leaves the selection alone.
     pub fn set_search_query(
         &mut self,
         query: impl Into<String>,
@@ -181,20 +178,50 @@ impl<M: InputModeKind> InputBaseState<M> {
         let query = query.into();
         let query_changed = query != self.search_session.query
             || case_insensitive != self.search_session.case_insensitive;
-        self.search_session.anchor_offset = if query_changed {
-            self.last_layout
-                .as_ref()
-                .map(|layout| layout.visible_range_offset.start)
-        } else {
-            None
-        };
+        self.search_session.anchor_offset = query_changed.then(|| self.search_anchor_offset());
         self.search_session.activate();
         self.search_session.update_query(query, case_insensitive);
         self.search_session.matcher.update(&self.text);
         if query_changed && let Some(anchor) = self.search_session.anchor_offset {
             self.search_session.matcher.update_cursor_by_offset(anchor);
+            if let Some(range) = self.current_search_match() {
+                self.select_search_match(range, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Where a new query starts looking for its first match: the start of the
+    /// selection, or the top of the viewport when the selection is not in view.
+    fn search_anchor_offset(&self) -> usize {
+        let cursor = self.selected_range().start;
+        match self.last_layout.as_ref() {
+            Some(layout) => {
+                let visible = &layout.visible_range_offset;
+                if (visible.start..=visible.end).contains(&cursor) {
+                    cursor
+                } else {
+                    visible.start
+                }
+            }
+            None => cursor,
+        }
+    }
+
+    /// The range of the current match, `None` without matches.
+    fn current_search_match(&self) -> Option<Range<usize>> {
+        let matcher = &self.search_session.matcher;
+        let ix = matcher.current()?;
+        matcher.matched_ranges().get(ix).cloned()
+    }
+
+    /// Select a match and reveal it with the surrounding-line padding, so
+    /// closing the search leaves the caret on it, ready to edit.
+    fn select_search_match(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.set_selected_range(range.clone(), cx);
+        // Match order does not describe viewport direction after a manual
+        // scroll. Always allow search navigation to reveal the active match.
+        self.scroll_to_with_padding(range.end, None, ScrollPadding::SurroundingLines, cx);
     }
 
     /// End the search: hide the built-in panel and the match highlights. The
@@ -207,18 +234,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
         self.sync_search_matcher();
         let range = self.search_session.matcher.next()?;
-        // Match order does not describe viewport direction after a manual
-        // scroll. Always allow search navigation to reveal the active match.
-        self.scroll_to_with_padding(range.end, None, ScrollPadding::SurroundingLines, cx);
+        self.select_search_match(range.clone(), cx);
         Some(range)
     }
 
     pub fn previous_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
         self.sync_search_matcher();
         let range = self.search_session.matcher.next_back()?;
-        // Match order does not describe viewport direction after a manual
-        // scroll. Always allow search navigation to reveal the active match.
-        self.scroll_to_with_padding(range.start, None, ScrollPadding::SurroundingLines, cx);
+        self.select_search_match(range.clone(), cx);
         Some(range)
     }
 
@@ -242,17 +265,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         else {
             return false;
         };
-        let next = matcher.peek().unwrap_or_else(|| range.clone());
-        let direction = matcher
-            .has_next_without_wrap()
-            .then_some(MoveDirection::Down);
-        if direction.is_none() {
+        if !matcher.has_next_without_wrap() {
             matcher.set_current_match_index(0);
         }
         matcher.begin_replacement();
         let range_utf16 = self.range_to_utf16(&range);
-        self.scroll_to(next.end, direction, cx);
         self.replace_text_in_range_silent(Some(range_utf16), replacement, window, cx);
+        // The replacement keeps the next match current; select it, so the
+        // caret stays on it like it does after `next_search_match`.
+        self.sync_search_matcher();
+        if let Some(range) = self.current_search_match() {
+            self.select_search_match(range, cx);
+        }
         true
     }
 
@@ -388,22 +412,18 @@ impl SearchMatcher {
         }
     }
 
-    fn peek(&self) -> Option<Range<usize>> {
-        self.next_index()
-            .and_then(|ix| self.matched_ranges.get(ix).cloned())
-    }
-
     fn has_next_without_wrap(&self) -> bool {
         self.current_match_ix < self.matched_ranges.len().saturating_sub(1)
     }
 
+    /// Make the first match that ends at or after `offset` current, wrapping
+    /// to the first match when every match ends before it.
     pub fn update_cursor_by_offset(&mut self, offset: usize) {
-        for (ix, range) in self.matched_ranges.iter().enumerate() {
-            self.current_match_ix = ix;
-            if range.contains(&offset) || range.end >= offset {
-                return;
-            }
-        }
+        self.current_match_ix = self
+            .matched_ranges
+            .iter()
+            .position(|range| range.end >= offset)
+            .unwrap_or(0);
     }
 
     /// Preserve the current logical match while a replacement mutates text.

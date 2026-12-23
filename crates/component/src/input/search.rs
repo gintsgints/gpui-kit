@@ -1,6 +1,5 @@
 use ropey::Rope;
 use rust_i18n::t;
-use std::ops::Range;
 
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half,
@@ -119,7 +118,7 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
                         // Handle search input changes
                         match ev {
                             InputEvent::Change => {
-                                this.update_search_query(None, cx);
+                                this.update_search_query(cx);
                             }
                             _ => {}
                         }
@@ -141,7 +140,6 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         &mut self,
         selected_text: &Rope,
         replace_mode: bool,
-        visible_range_offset: Option<Range<usize>>,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -162,18 +160,14 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
 
         // The `set_value` does not emit `InputEvent::Change`, so update the query
         // here to match the value of the search input.
-        self.update_search_query(visible_range_offset, cx);
+        self.update_search_query(cx);
     }
 
     /// Update the matcher by the value of the search input.
     ///
-    /// The `visible_range_offset` is to select the nearest match of the visible range,
-    /// it is passed in, because the editor may be borrowed by the caller.
-    fn update_search_query(
-        &mut self,
-        visible_range_offset: Option<Range<usize>>,
-        cx: &mut Context<Self>,
-    ) {
+    /// The editor picks the current match itself: a changed query selects the
+    /// first match at or after its cursor, so the panel only mirrors the result.
+    fn update_search_query(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value();
         let editor = self.editor.clone();
         let _ = editor.update(cx, |state, cx| {
@@ -181,11 +175,6 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         });
         if let Ok(session) = editor.read_with(cx, |state, _| state.search_session().clone()) {
             self.session = session;
-        }
-        if let Some(visible_range_offset) = visible_range_offset {
-            self.session
-                .matcher
-                .update_cursor_by_offset(visible_range_offset.start);
         }
         cx.notify();
     }
@@ -383,7 +372,7 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.session.case_insensitive =
                                                     !this.session.case_insensitive;
-                                                this.update_search_query(None, cx);
+                                                this.update_search_query(cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -556,8 +545,9 @@ mod tests {
         matcher.update_cursor_by_offset(30);
         assert_eq!(matcher.current_match_index(), 2);
 
+        // Past the last match, the search wraps to the first one.
         matcher.update_cursor_by_offset(31);
-        assert_eq!(matcher.current_match_index(), 2);
+        assert_eq!(matcher.current_match_index(), 0);
     }
 
     #[test]

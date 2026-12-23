@@ -371,15 +371,7 @@ impl<M: OverlayMode> InputOverlayHost<M> {
                 self.search.update(cx, |panel, cx| {
                     if search_open {
                         let selected = Rope::from(search_session.query.clone());
-                        let visible = search_session.anchor_offset.map(|offset| offset..offset);
-                        panel.show_with_focus(
-                            &selected,
-                            replace_mode,
-                            visible,
-                            !cfg!(test),
-                            window,
-                            cx,
-                        );
+                        panel.show_with_focus(&selected, replace_mode, !cfg!(test), window, cx);
                     } else {
                         panel.hide_with_focus(!cfg!(test), window, cx);
                     }

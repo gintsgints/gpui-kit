@@ -240,12 +240,13 @@ editor.update(cx, |state, cx| {
 ```rust
 let editor = cx.new(|cx| EditorState::new(window, cx).searchable(false));
 
-// 从应用自己的搜索框发起搜索
+// 从应用自己的搜索框发起搜索。查询改变时，会选中光标处或其后的第一个匹配项，
+// 并把它滚动到可见区域
 editor.update(cx, |state, cx| {
     state.set_search_query("needle", true, cx);
 });
 
-// 在匹配项之间移动，每次调用都会把匹配项滚动到可见区域
+// 在匹配项之间移动，每次调用都会选中匹配项并把它滚动到可见区域
 editor.update(cx, |state, cx| {
     state.next_search_match(cx);
     state.previous_search_match(cx);

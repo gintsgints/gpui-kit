@@ -8738,6 +8738,135 @@ mod tests {
         });
     }
 
+    /// Text with `match` on rows 20, 60 and 100 of 160, for the tests that
+    /// search below the fold.
+    fn rows_with_matches() -> String {
+        (0..160)
+            .map(|row| {
+                if matches!(row, 20 | 60 | 100) {
+                    format!("match on row {row}")
+                } else {
+                    format!("line {row}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[gpui::test]
+    fn test_search_query_selects_and_reveals_the_match_below_the_fold(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let text = rows_with_matches();
+        let start = text.find("match on row 60").unwrap();
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(text.clone(), window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        });
+        cx.run_until_parked();
+        let scroll_before = input.read_with(&cx, |state, _| {
+            assert!(
+                state.visible_row_range().unwrap().end <= 60,
+                "the match must start below the viewport"
+            );
+            state.scroll_handle.offset().y
+        });
+
+        // Typing a query anchors on the cursor, so with the cursor in the
+        // middle of the text the match after it wins over the first one.
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(start - 5..start - 5, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_search_query("match", true, cx);
+                assert_eq!(state.search_session().matcher.label(), "2/3");
+                assert_eq!(state.selected_range(), start..start + "match".len());
+            });
+        });
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert!(state.visible_row_range().unwrap().contains(&60));
+            assert_ne!(state.scroll_handle.offset().y, scroll_before);
+        });
+
+        // Setting the same query again keeps the selection where it is.
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                state.set_search_query("match", true, cx);
+                assert_eq!(state.selected_range(), 0..0);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_search_navigation_moves_the_selection(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let text = rows_with_matches();
+        let ranges = text
+            .match_indices("match")
+            .map(|(start, found)| start..start + found.len())
+            .collect::<Vec<_>>();
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_search_query("match", true, cx);
+                assert_eq!(state.selected_range(), ranges[0]);
+                state.next_search_match(cx);
+                assert_eq!(state.selected_range(), ranges[1]);
+                state.previous_search_match(cx);
+                assert_eq!(state.selected_range(), ranges[0]);
+                // Navigation wraps, and the selection follows it.
+                state.previous_search_match(cx);
+                assert_eq!(state.selected_range(), ranges[2]);
+            });
+        });
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert!(state.visible_row_range().unwrap().contains(&100));
+        });
+    }
+
+    #[gpui::test]
+    fn test_replacing_a_match_selects_the_next_one(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("foo bar foo baz foo", window, cx);
+                state.set_selected_range(0..0, cx);
+                state.set_search_query("foo", true, cx);
+                assert_eq!(state.selected_range(), 0..3);
+
+                assert!(state.replace_current_search_match("qux", window, cx));
+                assert_eq!(state.text.to_string(), "qux bar foo baz foo");
+                assert_eq!(state.selected_range(), 8..11);
+
+                // Replacing the last match wraps to the first one left.
+                state.next_search_match(cx);
+                assert!(state.replace_current_search_match("qux", window, cx));
+                assert_eq!(state.text.to_string(), "qux bar foo baz qux");
+                assert_eq!(state.selected_range(), 8..11);
+            });
+        });
+    }
+
     #[gpui::test]
     fn test_search_reveals_offscreen_wrapped_match(cx: &mut TestAppContext) {
         let input_view = InputView::new(cx);
